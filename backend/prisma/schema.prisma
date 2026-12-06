@@ -1,0 +1,258 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  CONTRACTOR
+  ENGINEER
+  PROJECT_MANAGER
+  ADMIN
+}
+
+enum UserApprovalStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
+enum RfiStatus {
+  DRAFT
+  SUBMITTED
+  SCHEDULED
+  INSPECTED
+  APPROVED
+  REJECTED
+  PARTLY_APPROVED
+}
+
+enum SegmentStatus {
+  ACTIVE
+  REVOKED
+}
+
+model User {
+  id              String             @id @default(uuid())
+  email           String             @unique
+  name            String
+  passwordHash    String?
+  role            UserRole
+  approvalStatus  UserApprovalStatus @default(APPROVED)
+  isActive        Boolean            @default(true)
+  approvedAt      DateTime?
+  approvedById    String?
+  rejectionReason String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  createdRfis        Rfi[]                @relation("RfiCreatedBy")
+  scheduledRfis      Rfi[]                @relation("RfiScheduledBy")
+  inspectedRfis      Rfi[]                @relation("RfiInspectedBy")
+  decidedRfis        Rfi[]                @relation("RfiDecidedBy")
+  approvedSegs       RfiApprovedSegment[] @relation("SegmentApprovedBy")
+  revokedSegs        RfiApprovedSegment[] @relation("SegmentRevokedBy")
+  monthlyPlans       MonthlyPlan[]
+  auditLogs          AuditLog[]
+  packageAssignments PackageAssignment[]  @relation("AssignmentUser")
+  assignedMembers    PackageAssignment[]  @relation("AssignmentAssignedBy")
+}
+
+model Package {
+  id                   String   @id @default(uuid())
+  code                 String   @unique
+  name                 String
+  startChainageM       Int      @default(0)
+  endChainageM         Int      @default(20000)
+  totalPhysicalLengthM Int      @default(20000)
+  nextRfiSeq           Int      @default(1)
+  isOnHold             Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  chainageEquations ChainageEquation[]
+  rfis              Rfi[]
+  approvedSegments  RfiApprovedSegment[]
+  monthlyPlans      MonthlyPlan[]
+  assignments       PackageAssignment[]
+  auditLogs         AuditLog[]
+}
+
+model PackageAssignment {
+  id           String   @id @default(uuid())
+  packageId    String
+  userId       String
+  role         UserRole
+  isActive     Boolean  @default(true)
+  assignedById String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  package    Package @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  user       User    @relation("AssignmentUser", fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy User    @relation("AssignmentAssignedBy", fields: [assignedById], references: [id])
+
+  @@unique([packageId, userId])
+  @@index([userId, isActive])
+  @@index([packageId, isActive])
+}
+
+model ChainageEquation {
+  id            String   @id @default(uuid())
+  packageId     String
+  sequenceOrder Int
+  backChainageM Int
+  aheadChainageM Int
+  description   String?
+  createdAt     DateTime @default(now())
+
+  package Package @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@unique([packageId, sequenceOrder])
+  @@index([packageId])
+}
+
+model Layer {
+  id            String   @id @default(uuid())
+  code          String   @unique
+  name          String
+  sequenceOrder Int      @unique
+  curingHours   Int      @default(0)
+  minLengthM    Int      @default(100)
+  colorHex      String   @default("#3b82f6")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  rfis             Rfi[]
+  approvedSegments RfiApprovedSegment[]
+  monthlyPlans     MonthlyPlan[]
+}
+
+model Rfi {
+  id             String    @id @default(uuid())
+  rfiNumber      String    @unique
+  baseNumber     String
+  revision       Int       @default(0)
+  parentRfiId    String?
+  packageId      String
+  layerId        String
+  startChainageM Int
+  endChainageM   Int
+  startZone      Int       @default(0)
+  endZone        Int       @default(0)
+  physStartM     Int
+  physEndM       Int
+  status         RfiStatus @default(DRAFT)
+  version        Int       @default(1)
+  atRisk         Boolean   @default(false)
+  atRiskReason   String?
+
+  workDescription String?
+  inspectionNotes String?
+  decisionRemarks String?
+  rejectionReason String?
+
+  createdById   String
+  scheduledById String?
+  inspectedById String?
+  decidedById   String?
+
+  submittedAt  DateTime?
+  scheduledFor DateTime?
+  scheduledAt  DateTime?
+  inspectedAt  DateTime?
+  decidedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  parentRfi   Rfi?    @relation("RfiRevisions", fields: [parentRfiId], references: [id])
+  revisions   Rfi[]   @relation("RfiRevisions")
+  package     Package @relation(fields: [packageId], references: [id])
+  layer       Layer   @relation(fields: [layerId], references: [id])
+  createdBy   User    @relation("RfiCreatedBy", fields: [createdById], references: [id])
+  scheduledBy User?   @relation("RfiScheduledBy", fields: [scheduledById], references: [id])
+  inspectedBy User?   @relation("RfiInspectedBy", fields: [inspectedById], references: [id])
+  decidedBy   User?   @relation("RfiDecidedBy", fields: [decidedById], references: [id])
+
+  approvedSegments RfiApprovedSegment[]
+  auditLogs        AuditLog[]
+
+  @@index([packageId, layerId, status])
+  @@index([packageId, layerId, physStartM, physEndM])
+  @@index([baseNumber])
+}
+
+model RfiApprovedSegment {
+  id               String        @id @default(uuid())
+  rfiId            String
+  packageId        String
+  layerId          String
+  startChainageM   Int
+  endChainageM     Int
+  startZone        Int           @default(0)
+  endZone          Int           @default(0)
+  physStartM       Int
+  physEndM         Int
+  status           SegmentStatus @default(ACTIVE)
+  approvedAt       DateTime      @default(now())
+  approvedById     String
+  revokedAt        DateTime?
+  revokedById      String?
+  revocationReason String?
+
+  rfi        Rfi     @relation(fields: [rfiId], references: [id], onDelete: Cascade)
+  package    Package @relation(fields: [packageId], references: [id])
+  layer      Layer   @relation(fields: [layerId], references: [id])
+  approvedBy User    @relation("SegmentApprovedBy", fields: [approvedById], references: [id])
+  revokedBy  User?   @relation("SegmentRevokedBy", fields: [revokedById], references: [id])
+
+  @@index([packageId, layerId, status])
+  @@index([packageId, layerId, physStartM, physEndM])
+}
+
+model MonthlyPlan {
+  id                  String   @id @default(uuid())
+  packageId           String
+  layerId             String
+  month               DateTime
+  plannedKm           Float
+  cumulativePlannedKm Float
+  uploadedById        String
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  package    Package @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  layer      Layer   @relation(fields: [layerId], references: [id], onDelete: Cascade)
+  uploadedBy User    @relation(fields: [uploadedById], references: [id])
+
+  @@unique([packageId, layerId, month])
+  @@index([packageId, month])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  entityType String
+  entityId   String
+  packageId  String?
+  rfiId      String?
+  action     String
+  field      String?
+  oldValue   String?
+  newValue   String?
+  reason     String?
+  actorId    String
+  actorRole  UserRole
+  createdAt  DateTime @default(now())
+
+  package Package? @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  rfi     Rfi?     @relation(fields: [rfiId], references: [id], onDelete: SetNull)
+  actor   User     @relation(fields: [actorId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([packageId])
+  @@index([rfiId])
+  @@index([createdAt])
+}
