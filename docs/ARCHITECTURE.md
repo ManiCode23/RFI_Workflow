@@ -4,9 +4,21 @@
 
 ### 1.1 Functional Requirements
 - **Source of Truth**: Approved RFI segments are the **only** source of layer-wise physical progress (`km done`). No manual progress overrides exist.
-- **Configurable Hierarchy & Packages**:
-  - Road packages (e.g., `PKG1`, `PKG2`), default 20 km (`0+000` to `20+000`), managed by Admin.
+- **Public Home Page & Role-Aware Entry**:
+  - Public Home Page (`/`) is accessible without authentication, explaining the RFI workflow, 6-layer pavement hierarchy, and role capabilities.
+  - Unauthenticated users see a top-right **Login** button; authenticated users see their role badge, a direct **Role Access** button (`/rfis`, `/rfis?status=SUBMITTED`, `/dashboard`, or `/admin`), and **Sign Out**.
+- **JWT Authentication & Contractor Registration Approval**:
+  - Email + password authentication using `bcryptjs` password hashing and signed JWTs (`Authorization: Bearer <token>`).
+  - Contractors who self-register (`POST /api/auth/register`) are created with `approvalStatus = PENDING_APPROVAL` and `isActive = false`.
+  - Pending and rejected accounts are strictly blocked on the backend (`POST /api/auth/login` and `requireAuth` middleware) until an Admin approves the registration in the Admin Console.
+- **Configurable Hierarchy, Packages & Team Assignments**:
+  - Road packages (e.g., `PKG1`, `PKG2`), default 20 km (`0+000` to `20+000`), managed by Admin with mandatory Project Manager assignment (`pmEmail`) at creation.
+  - Package statuses derived from actual state & progress: `Not Started`, `In Progress`, `On Hold` (Admin toggle), and `Completed`.
+  - Assigned Project Managers manage Contractors and Engineers on their assigned packages using registered emails; Admins retain global access and override capabilities.
   - Road layers ordered bottom-to-top (default: `1. Embankment`, `2. Subgrade`, `3. GSB`, `4. WMM`, `5. DBM`, `6. BC`), with configurable curing times (Variant A) and minimum length rules (Variant D).
+- **Package-Level Access Control**:
+  - Contractors, Engineers, and Project Managers can access only packages to which they have an active `PackageAssignment`.
+  - Enforced server-side across packages, RFIs, progress summaries, strip view, stuck alerts, monthly plans, weekly PDF reports, and audit logs.
 - **Strict Server-Side State Machine (Core Req #1)**:
   - Allowed statuses: `DRAFT → SUBMITTED → SCHEDULED → INSPECTED → APPROVED | REJECTED | PARTLY_APPROVED`.
   - Allowed transitions enforced strictly on server by role:
@@ -23,12 +35,12 @@
   - Two open (`DRAFT`, `SUBMITTED`, `SCHEDULED`, `INSPECTED`) or `APPROVED` segments on the same package + layer may never overlap.
 - **Partial Approval & Splitting (Core Req #3)**:
   - On an `INSPECTED` RFI covering `[A, B)`, Engineer can approve one or more sub-stretches (e.g. `[10+000, 10+300)`) and reject the complement (`[10+300, 10+500)`).
-  - Original RFI transitions to `PARTLY_APPROVED`, approved segment(s) are persisted and immediately count toward `km done`, and each contiguous rejected remainder automatically spawns a `DRAFT` revision (`.../R1`, or `R1a/R1b` if split into two non-adjacent rejected ends) for the Contractor to remediate and submit.
+  - Original RFI transitions to `PARTLY_APPROVED`, approved segment(s) are persisted and immediately count toward `km done`, and each contiguous rejected remainder automatically spawns a `DRAFT` revision (`.../R1`, etc.) for the Contractor to remediate and submit.
 - **Progress Calculation & Interactive Strip View (Core Req #4)**:
   - `km done` for a package + layer = union length (in km, overlapping intervals counted once) of active (non-revoked) `APPROVED` segments.
-  - Strip View: horizontal axis = chainage (physical distance mapped to chainage labels including realignment markers), vertical axis = layers bottom-to-top (or top-to-bottom road cross-section view with clear layer rank), color-coded by status (`Approved`, `Under Inspection`, `Rejected`, `Not Started`, plus `At Risk` / `Revoked` indicators). Clicking any stretch opens a detail drawer listing all RFIs intersecting that stretch.
+  - Strip View: horizontal axis = chainage (physical distance mapped to chainage labels including realignment markers), vertical axis = layers, color-coded by status (`Approved`, `Under Inspection`, `Rejected`, `Revoked`, `Not Started`, plus `At Risk` overlay). Clicking any stretch opens a detail drawer listing all RFIs intersecting that stretch.
 - **Monthly Plan vs Actual (Core Req #5)**:
-  - Project Manager uploads/imports a monthly plan (CSV or structured table: package, layer, month, planned cumulative/monthly km).
+  - Project Manager uploads/imports a monthly plan (CSV or structured table: package, layer, month, planned km).
   - Dashboard displays planned vs actual cumulative km time-series chart per layer and computes **days behind/ahead** schedule.
 - **Stuck Stretches & SLA Monitoring (Core Req #6)**:
   - **Idle Approved Stretches**: Stretches where Layer `k` was approved `> 30 days` ago and Layer `k + 1` has not started (`0` open/approved RFIs covering that stretch).
@@ -36,7 +48,7 @@
 - **Concurrency Protection (Core Req #7)**:
   - Two engineers acting simultaneously on the same RFI: guarded by PostgreSQL row-level locking (`SELECT ... FOR UPDATE`) + optimistic version check (`version` column) inside a single ACID transaction. Only one succeeds; the other receives `409 Conflict` with a clear explanation.
 - **Complete Audit Trail (Core Req #8)**:
-  - Every entity creation, state change, split, revocation, plan upload, and admin config change creates an immutable `AuditLog` entry (`actorId`, `actorRole`, `entityType`, `entityId`, `action`, `field`, `oldValue`, `newValue`, `metadata`, `createdAt`).
+  - Every registration approval/rejection, package creation, PM/team assignment, removal, Admin override, RFI state change, split, revocation, plan upload, and layer config change creates an immutable `AuditLog` entry (`actorId`, `actorRole`, `packageId`, `entityType`, `entityId`, `action`, `field`, `oldValue`, `newValue`, `reason`, `createdAt`).
 - **Variants Implemented**:
   - **Variant A (Curing Time)**: Configurable `curingHours` per layer (e.g., `GSB = 24h`, `DBM = 72h`). Layer `k` cannot be raised/submitted until `now >= approvedAt + curingHours` across the entire requested stretch of Layer `k - 1`.
   - **Variant B (Revoked Approval)**: Engineer can revoke an approved stretch on lab-test failure. Approved segment is marked `REVOKED`, progress drops immediately, and all overlapping upper-layer RFIs (open or approved) are flagged `atRisk = true` with reason.
@@ -50,7 +62,7 @@
 ### 1.2 Non-Functional Requirements
 - **Strict Separation**: Standalone `backend/` (Node.js + Express + Prisma + PostgreSQL) and `frontend/` (React + JS + Vite + Tailwind + Shadcn-style UI + Recharts + Axios).
 - **Data Integrity**: Integer-meter precision for all chainage calculations (zero floating-point rounding drift), ACID transactions for all RFI mutations and splits.
-- **Security**: Clerk JWT verification in production, server-side RBAC middleware on every route, Zod request validation, parameterized Prisma queries, CORS & Helmet headers.
+- **Security**: Signed JWT verification (`jsonwebtoken`) + `bcryptjs` password hashing, server-side RBAC + package-level assignment middleware on every route, Zod request validation, parameterized Prisma queries, CORS & Helmet headers.
 - **Observability & Auditability**: Structured error responses (`{ error: { code, message, details } }`), immutable audit logs.
 
 ---
@@ -59,20 +71,18 @@
 
 | Capability / Action | Contractor | Engineer | Project Manager | Admin |
 |---|:---:|:---:|:---:|:---:|
-| View packages, layers, RFIs, strip view, dashboard | Assigned / All | Assigned / All | All | All |
-| Create Draft RFI (`POST /rfis`) | Yes | No | No | No |
-| Edit Draft RFI (`PATCH /rfis/:id`) | Yes (own) | No | No | No |
-| Submit RFI (`Draft → Submitted`) | Yes | No | No | No |
-| Create Revision from Rejected RFI (`R1`) | Yes | No | No | No |
-| Schedule Inspection (`Submitted → Scheduled`) | No | Yes | No | No |
-| Record Inspection (`Scheduled → Inspected`) | No | Yes | No | No |
-| Approve / Reject / Partial Approve (`Inspected → ...`) | No | Yes | No | No |
-| Revoke Approved Segment (Variant B) | No | Yes | No | No |
-| Upload / Edit Monthly Plan | No | No | Yes | No |
-| View Historical Progress / Export PDF & PNG | Yes | Yes | Yes | Yes |
-| Configure Packages, Chainage Equations, Layers, Curing | No | No | No | Yes |
-| Manage Users & Roles | No | No | No | Yes |
-| View Full System Audit Trail | Read (RFI) | Read (RFI) | Read | Full |
+| Self-register (starts `PENDING_APPROVAL`) | Yes | No | No | No |
+| Approve / reject pending registrations | No | No | No | Yes |
+| View packages, RFIs, strip view, dashboard | Assigned only | Assigned only | Assigned only | All |
+| Create Draft / Submit / Revise RFI | Yes (assigned) | No | No | No |
+| Schedule / Inspect / Approve / Reject / Split / Revoke RFI | No | Yes (assigned) | No | No |
+| Upload / Edit Monthly Plan | No | No | Yes (assigned) | No |
+| View Historical Progress / Export PDF & PNG | Assigned | Assigned | Assigned | All |
+| Create Packages & Assign initial PM | No | No | No | Yes |
+| Assign / Remove Contractors & Engineers on package | No | No | Yes (assigned) | Yes (override) |
+| Assign / Revoke Project Manager or toggle Package On Hold | No | No | No | Yes |
+| Configure Layers, Curing, Users & Roles | No | No | No | Yes |
+| View Audit Trail | Assigned packages | Assigned packages | Assigned packages | Full system |
 
 ---
 
@@ -81,33 +91,33 @@
 ```
 +-------------------------------------------------------------------------+
 |                           React + Vite Frontend                         |
-|  - Clerk Auth (@clerk/clerk-react) + Role Context                       |
-|  - Role Dashboards (Contractor, Engineer, PM, Admin)                    |
+|  - Public Home Page (/) + JWT Login / Contractor Registration Dialog    |
+|  - Role Dashboards, PM Team Console (/team), Package Details (/packages)|
 |  - Interactive Road Strip View (SVG + PNG Export)                       |
 |  - Planned vs Actual Charts (Recharts)                                  |
-|  - Axios API Client (auto attaches Bearer JWT & handles 409 conflicts)  |
+|  - Axios API Client (attaches Bearer JWT & handles 403/409 responses)   |
 +------------------------------------+------------------------------------+
-                                     | REST / JSON (HTTPS)
+                                     | REST / JSON (HTTP/HTTPS)
                                      v
 +-------------------------------------------------------------------------+
 |                        Node.js + Express Backend                        |
-|  - Middleware: Clerk JWT Auth / Dev Auth, RBAC Guard, Zod Validator     |
-|  - Controllers: Thin HTTP adapters                                      |
-|  - Domain Services (Pure + Transactional):                              |
+|  - Middleware: JWT Auth (requireAuth), RBAC Guard, Zod Validator        |
+|  - Domain Services:                                                     |
+|      * packageAccessService (package isolation, derived package status) |
 |      * chainageService (equations, parsing, interval algebra, gaps)     |
 |      * stateMachineService (strict role + transition validation)        |
 |      * rfiService (raise, submit, schedule, inspect, decide, split)     |
 |      * progressService (union km, as-of-date, strip segments, stuck)    |
 |      * planService (monthly CSV/JSON import, cumulative, days-behind)   |
 |      * reportService (PDFKit weekly package report)                     |
-|      * auditService (immutable field-level diffs)                       |
+|      * auditService (immutable field-level & package-scoped logs)       |
 +------------------------------------+------------------------------------+
                                      | Prisma ORM (ACID + Row Locks)
                                      v
 +-------------------------------------------------------------------------+
-|                            PostgreSQL 17 DB                             |
-|  Users, Packages, ChainageEquations, Layers, Rfis, RfiApprovedSegments, |
-|  MonthlyPlans, AuditLogs                                                |
+|                           PostgreSQL Database                           |
+|  Users, Packages, PackageAssignments, ChainageEquations, Layers, Rfis,  |
+|  RfiApprovedSegments, MonthlyPlans, AuditLogs                           |
 +-------------------------------------------------------------------------+
 ```
 
@@ -115,158 +125,92 @@
 
 ## 4. PostgreSQL Database Schema (Prisma Models)
 
-- **`User`**: `id (uuid)`, `clerkId (unique, nullable for pre-seeded invites)`, `email (unique)`, `name`, `role (CONTRACTOR | ENGINEER | PROJECT_MANAGER | ADMIN)`, `isActive`, `createdAt`, `updatedAt`.
-- **`Package`**: `id (uuid)`, `code (unique, e.g. PKG1)`, `name`, `startChainageM (int, 0)`, `endChainageM (int, 20000)`, `totalPhysicalLengthM (int)`, `nextRfiSeq (int)`, `createdAt`, `updatedAt`.
+- **`User`**: `id (uuid)`, `email (unique)`, `name`, `passwordHash`, `role (CONTRACTOR | ENGINEER | PROJECT_MANAGER | ADMIN)`, `approvalStatus (PENDING_APPROVAL | APPROVED | REJECTED)`, `isActive`, `approvedAt`, `approvedById`, `rejectionReason`, `createdAt`, `updatedAt`.
+- **`Package`**: `id (uuid)`, `code (unique, e.g. PKG1)`, `name`, `startChainageM (int, 0)`, `endChainageM (int, 20000)`, `totalPhysicalLengthM (int)`, `nextRfiSeq (int)`, `isOnHold (boolean, default false)`, `createdAt`, `updatedAt`.
+- **`PackageAssignment`**: `id (uuid)`, `packageId (FK)`, `userId (FK)`, `role (UserRole)`, `isActive (boolean, default true)`, `assignedById (FK User)`, `createdAt`, `updatedAt`. Unique `(packageId, userId)`.
 - **`ChainageEquation`**: `id (uuid)`, `packageId (FK)`, `sequenceOrder (int)`, `backChainageM (int, e.g. 14600)`, `aheadChainageM (int, e.g. 14450)`, `description`, `createdAt`.
-  - Enables computing alignment zones deterministically: Zone 0 `[0, 14600]`, Zone 1 `[14450, 20000]` with physical offset `14600 - 14450 = +150m`.
 - **`Layer`**: `id (uuid)`, `code (unique, EMB, SUBGRADE, GSB, WMM, DBM, BC)`, `name`, `sequenceOrder (int, unique)`, `curingHours (int, default 0)`, `minLengthM (int, default 100)`, `colorHex`, `createdAt`.
-- **`Rfi`**:
-  - `id (uuid)`
-  - `rfiNumber (unique, e.g. PKG1/GSB/0001 or PKG1/GSB/0001/R1)`
-  - `baseNumber (e.g. PKG1/GSB/0001)`
-  - `revision (int, 0 for original, 1, 2...)`
-  - `parentRfiId (nullable self-FK)`
-  - `packageId (FK)`, `layerId (FK)`
-  - `startChainageM (int)`, `endChainageM (int)`
-  - `startZone (int, default 0)`, `endZone (int, default 0)`
-  - `physStartM (int)`, `physEndM (int)` — canonical linear road interval `[physStartM, physEndM)`
-  - `status (DRAFT | SUBMITTED | SCHEDULED | INSPECTED | APPROVED | REJECTED | PARTLY_APPROVED)`
-  - `version (int, default 1)` — optimistic concurrency + `FOR UPDATE` row lock
-  - `atRisk (boolean, default false)`, `atRiskReason (text, nullable)`
-  - `workDescription`, `inspectionNotes`, `decisionRemarks`, `rejectionReason`
-  - `createdById (FK User)`, `scheduledById`, `inspectedById`, `decidedById`
-  - `submittedAt`, `scheduledFor`, `scheduledAt`, `inspectedAt`, `decidedAt`, `createdAt`, `updatedAt`
-- **`RfiApprovedSegment`**:
-  - `id (uuid)`
-  - `rfiId (FK)`
-  - `packageId (FK)`, `layerId (FK)`
-  - `startChainageM (int)`, `endChainageM (int)`, `startZone (int)`, `endZone (int)`
-  - `physStartM (int)`, `physEndM (int)`
-  - `status (ACTIVE | REVOKED)`
-  - `approvedAt (DateTime)`, `approvedById (FK)`
-  - `revokedAt (DateTime, nullable)`, `revokedById (FK, nullable)`, `revocationReason (text, nullable)`
-- **`MonthlyPlan`**:
-  - `id (uuid)`, `packageId (FK)`, `layerId (FK)`, `month (DateTime - 1st of month)`, `plannedKm (Decimal/Float)`, `cumulativePlannedKm (Float)`, `uploadedById (FK)`, `createdAt`, `updatedAt`. Unique `(packageId, layerId, month)`.
-- **`AuditLog`**:
-  - `id (uuid)`, `entityType`, `entityId`, `rfiId (nullable FK)`, `action`, `field`, `oldValue (jsonb/text)`, `newValue (jsonb/text)`, `actorId (FK)`, `actorRole`, `reason`, `createdAt`.
+- **`Rfi`**: `id`, `rfiNumber`, `baseNumber`, `revision`, `parentRfiId`, `packageId`, `layerId`, `startChainageM`, `endChainageM`, `startZone`, `endZone`, `physStartM`, `physEndM`, `status`, `version`, `atRisk`, `atRiskReason`, descriptions/notes/reasons, actor foreign keys, lifecycle timestamps.
+- **`RfiApprovedSegment`**: `id`, `rfiId`, `packageId`, `layerId`, `startChainageM`, `endChainageM`, `startZone`, `endZone`, `physStartM`, `physEndM`, `status (ACTIVE | REVOKED)`, `approvedAt`, `approvedById`, `revokedAt`, `revokedById`, `revocationReason`.
+- **`MonthlyPlan`**: `id`, `packageId`, `layerId`, `month`, `plannedKm`, `cumulativePlannedKm`, `uploadedById`, `createdAt`, `updatedAt`. Unique `(packageId, layerId, month)`.
+- **`AuditLog`**: `id`, `entityType`, `entityId`, `packageId (nullable FK)`, `rfiId (nullable FK)`, `action`, `field`, `oldValue`, `newValue`, `reason`, `actorId (FK)`, `actorRole`, `createdAt`.
 
 ---
 
 ## 5. Backend API Endpoints
 
-### Auth & Reference Data
-- `GET /api/health` — DB health check
-- `GET /api/me` — Current authenticated user profile & role
-- `GET /api/packages` — List packages with chainage equations
-- `POST /api/packages` (`ADMIN`) — Create package
-- `PATCH /api/packages/:id` (`ADMIN`) — Update package / add chainage equations
-- `GET /api/layers` — List ordered layers with curing hours & min length
-- `PUT /api/layers/order` (`ADMIN`) — Configure layer sequence, curing hours, min length
-- `GET /api/users` (`ADMIN`) — List users
-- `POST /api/users` (`ADMIN`) — Create/invite user with role
-- `PATCH /api/users/:id` (`ADMIN`) — Update role/status
+### Health, Auth & User Approvals
+- `GET /api/health` — DB health check (`authMode: 'jwt'`)
+- `POST /api/auth/login` — Email/password verification; blocks `PENDING_APPROVAL`, `REJECTED`, and inactive users; returns signed JWT + safe user profile
+- `POST /api/auth/register` — Self-register Contractor with `PENDING_APPROVAL` and `isActive: false` (no token issued)
+- `GET /api/auth/me` — Current authenticated user profile & role
+- `GET /api/users` (`ADMIN`) — List users (supports `?approvalStatus=PENDING_APPROVAL`)
+- `POST /api/users` (`ADMIN`) — Provision approved user with role & password
+- `POST /api/users/:id/approve` (`ADMIN`) — Approve & activate pending registration
+- `POST /api/users/:id/reject` (`ADMIN`) — Reject registration with optional reason
+- `PATCH /api/users/:id` (`ADMIN`) — Update name, role, active status, or password
 
-### RFI Lifecycle & Workflow
-- `GET /api/rfis` — Filter by `packageId`, `layerId`, `status`, `atRisk`, `physStartM`, `physEndM`, `search`
-- `GET /api/rfis/:id` — Full RFI details, approved segments, revisions, and audit trail
-- `POST /api/rfis` (`CONTRACTOR`) — Raise RFI (Draft, or `submitNow: true`); enforces layer-below, curing, overlap, min-length
-- `PATCH /api/rfis/:id` (`CONTRACTOR`) — Edit Draft RFI; re-validates rules
-- `POST /api/rfis/:id/submit` (`CONTRACTOR`) — `DRAFT → SUBMITTED`
-- `POST /api/rfis/:id/revise` (`CONTRACTOR`) — Create next revision (`R1`, `R2`...) from a `REJECTED` RFI
-- `POST /api/rfis/:id/schedule` (`ENGINEER`) — `SUBMITTED → SCHEDULED` (requires `version`, `scheduledFor`)
-- `POST /api/rfis/:id/inspect` (`ENGINEER`) — `SCHEDULED → INSPECTED` (requires `version`, `inspectionNotes`)
-- `POST /api/rfis/:id/decide` (`ENGINEER`) — `INSPECTED → APPROVED | REJECTED | PARTLY_APPROVED` (requires `version`; for `PARTLY_APPROVED`, accepts `approvedRanges: [{ startChainage, endChainage, startZone?, endZone? }]`, splits remainder into `DRAFT` revision(s))
-- `POST /api/rfis/:id/revoke` (`ENGINEER`) — Variant B: revoke approved segment(s) on lab test failure, flag upper-layer RFIs `atRisk`
+### Packages, Status & Team Management
+- `GET /api/packages` — Lists packages visible to caller (all for `ADMIN`; assigned only for others) with derived `status`, `statusLabel`, `overallPercent`, `assignedPm`, and `teamCounts`
+- `GET /api/packages/:id` — Detailed package view (layer progress, PM, Contractors, Engineers, assignments, package audit logs); enforces `assertPackageAccess`
+- `POST /api/packages` (`ADMIN`) — Create package with mandatory `pmEmail` assignment
+- `PATCH /api/packages/:id/status` (`ADMIN`) — Toggle `isOnHold` (`On Hold` / resume)
+- `PUT /api/packages/:id/equations` (`ADMIN`) — Configure realignment chainage equations
+- `GET /api/packages/:id/team` — View package assignments (`assertPackageAccess`)
+- `POST /api/packages/:id/team` (`ADMIN` or assigned `PROJECT_MANAGER`) — Assign user by unique registered email (PM limited to Contractors & Engineers)
+- `PATCH /api/packages/:id/team/:userId` / `DELETE /api/packages/:id/team/:userId` (`ADMIN` or assigned `PROJECT_MANAGER`) — Activate/deactivate member access (PM blocked from modifying PM/Admin accounts; Admin overrides logged)
 
-### Progress, Strip View, Plans, Alerts, Reports & Audit
-- `GET /api/progress/summary` — `?packageId=...&asOf=YYYY-MM-DD`: layer-wise `kmDone`, `totalKm`, `%`, active/open/rejected counts
-- `GET /api/progress/strip` — `?packageId=...&asOf=...`: normalized strip segments per layer + realignment markers + click-through RFI IDs
-- `GET /api/progress/stuck` — `?packageId=...`: stretches approved `>30d` without next layer started + RFIs waiting `>48h` for inspection
-- `GET /api/plans` — `?packageId=...`: monthly planned vs actual cumulative time series + days behind/ahead per layer
-- `POST /api/plans/import` (`PROJECT_MANAGER`) — Bulk JSON or CSV upload of monthly planned km
-- `GET /api/reports/weekly-pdf` — `?packageId=...`: streams generated PDF progress report
-- `GET /api/audit-logs` — Filterable audit history (`entityId`, `rfiId`, `actorId`, `limit`)
+### Layers, RFIs, Progress, Plans, Reports & Audit
+- `GET /api/layers` / `PUT /api/layers/order` (`ADMIN`)
+- `GET /api/rfis`, `GET /api/rfis/:id`, `POST /api/rfis`, `PATCH /api/rfis/:id`, `POST /api/rfis/:id/submit`, `POST /api/rfis/:id/revise`, `POST /api/rfis/:id/schedule`, `POST /api/rfis/:id/inspect`, `POST /api/rfis/:id/decide`, `POST /api/rfis/:id/revoke` (all package-scoped via `assertPackageAccess`)
+- `GET /api/progress/summary`, `GET /api/progress/strip`, `GET /api/progress/stuck` (all package-scoped)
+- `GET /api/plans`, `POST /api/plans/import` (`PROJECT_MANAGER`, package-scoped)
+- `GET /api/reports/weekly-pdf` (package-scoped PDF stream)
+- `GET /api/audit-logs` (`ADMIN` sees full system log; non-Admins scoped to assigned packages)
 
 ---
 
 ## 6. Frontend Pages & Dashboard Structure
 
-1. **App Shell & Navigation**:
-   - Persistent enterprise sidebar with role badge, package selector, Clerk UserButton (or dev role switcher in `AUTH_MODE=dev`), and navigation links filtered/highlighted by role.
-2. **Executive / PM Dashboard (`/`)**:
-   - KPI cards: Overall Package Progress, Total Approved Layer-km, Stuck Stretches (>30d), Overdue Inspections (>48h), At-Risk RFIs.
-   - Layer-wise Progress Bars + Planned vs Actual Recharts Area/Line Chart + "Days Behind" indicator table + Historical "As-Of Date" time-travel picker + Weekly PDF download button.
-3. **Interactive Road Strip View (`/strip-view`)**:
-   - Linear road schematic from `0+000` to `20+000` (with Realignment markers if configured), layers stacked vertically, color-coded segments (`Approved`, `Under Inspection`, `Rejected`, `Not Started`, `At Risk` hatch/border).
-   - Zoom/range filter + "As-Of Date" toggle + **Export PNG** button.
-   - Clicking any stretch opens a slide-over sheet listing all RFIs covering that stretch with direct links.
-4. **RFI Workspace (`/rfis` & `/rfis/:id`)**:
-   - Filterable table (Package, Layer, Status, At-Risk, Chainage search) with status badges and revision indicators (`PKG1/GSB/0042/R1`).
-   - "Raise RFI" modal (Contractor): chainage input (`10+000` format), zone selector (shown when realignment creates duplicate station band), instant validation feedback displaying exact missing stretches / curing countdown / overlap conflicts.
-   - RFI Detail View: timeline stepper, action buttons gated by role & current state, confirmation dialogs for `Approve`, `Reject`, `Partial Approve` (interactive sub-range builder), `Revoke Approval`, optimistic `version` conflict alert banner, and full field-level Audit Trail tab.
-5. **Monthly Plan Manager (`/plans`)** (PM view + read-only for others):
-   - CSV template download, CSV/grid upload, and layer-by-layer planned km editor.
-6. **Stuck Stretches & Alerts (`/alerts`)**:
-   - Two tabs: `>30 Days Idle Approved Stretches` and `>48 Hours Pending Inspections` + `At-Risk Upper Layers (Revoked Dependencies)`.
-7. **Admin Console (`/admin`)**:
-   - Packages & Chainage Equations manager, Layer Order & Curing/Min-Length settings, User Role management, Full System Audit Log viewer.
+1. **Public Home Page (`/`) & Login (`/login`)**:
+   - Accessible when logged out with top-right **Login** button (Email/Password Sign In & Contractor Self-Registration modal).
+   - When logged in, top-right displays role badge, **Role Access** button, and **Sign Out**.
+   - Interactive rule simulator, RFI lifecycle stepper, 6-layer cross-section, engineering control cards, and role matrix.
+2. **App Shell (`AppLayout`)**:
+   - Sidebar navigation (`Dashboard`, `Road Strip View`, `RFI Register`, `Monthly Plan`, `Stuck & SLA Alerts`, `Package Team` for PM, `Admin Console` for Admin), assigned package selector, user role badge, and Sign Out button.
+3. **Executive / PM Dashboard (`/dashboard`)**:
+   - KPIs, layer progress bars, Recharts Planned vs Actual cumulative chart, days-behind table, historical `asOf` date picker, and Weekly Progress PDF download.
+4. **Interactive Road Strip View (`/strip-view`)**:
+   - Horizontal chainage, stacked layers, realignment markers, `At Risk` overlay, clickable stretch RFI drawer, `asOf` snapshot, and PNG export.
+5. **RFI Register & Detail (`/rfis`, `/rfis/:id`)**:
+   - Filters, Raise RFI modal, lifecycle stepper, role-gated actions, Partial Approve split modal, Revoke modal, `409 Conflict` handling, and RFI audit log.
+6. **Monthly Plan Manager (`/plans`)** & **Stuck & SLA Alerts (`/alerts`)**
+7. **Package Team Management (`/team`)** & **Package Detail View (`/packages/:id`)**:
+   - PM team management + Admin/PM package detail monitoring (status badge, layer progress, PM, Contractors, Engineers, email assignment, remove/reactivate, and package audit trail).
+8. **Admin Console (`/admin`)**:
+   - Packages & Monitoring (create package with PM email, status badges, click-through to `/packages/:id`), Layer Order & Curing, Users & Pending Contractor Approvals (Approve/Reject), and System Audit Log.
 
 ---
 
 ## 7. Complex Business Rules & Edge Cases
-
-1. **Partial Approval Splitting**:
-   - Suppose RFI `[10+000, 10+500)` has middle `[10+150, 10+350)` approved and left `[10+000, 10+150)` + right `[10+350, 10+500)` rejected.
-   - System splits cleanly: creates approved segment `[10+150, 10+350)` on original RFI (`PARTLY_APPROVED`), and creates revision(s) `.../R1` (`[10+000, 10+150)`) and `.../R1-2` or `.../R2` (`[10+350, 10+500)`) if two disjoint remainders exist, or `.../R1` when one contiguous remainder exists (the standard `10+000..10+300` approved, `10+300..10+500` rejected case).
-2. **Union Length Calculation (Overlap Counting Once)**:
-   - Interval merge algorithm sorts `[physStartM, physEndM)` ascending, merges overlapping/touching intervals, and sums `(end - start) / 1000`.
-3. **As-Of-Date Historical Progress**:
-   - Segment counts as approved on `asOf` iff `approvedAt <= asOfEndOfDay` AND (`revokedAt == null || revokedAt > asOfEndOfDay`).
-4. **Curing Time (Variant A) Across Split Lower Segments**:
-   - If `[10+000, 10+500)` on GSB was approved in two RFIs (`10+000..10+300` 48h ago, `10+300..10+500` 6h ago) and GSB curing = 24h, WMM on `[10+000, 10+500)` is blocked specifically naming `"Curing period (24h) not completed for GSB on 10+300 to 10+500"`.
-5. **Realignment Chainage Mapping (Variant C)**:
-   - Back-equation `14+600 -> 14+450` creates overlapping station labels `[14+450, 14+600]` in Zone 0 (`phys [14450, 14600]`) and Zone 1 (`phys [14600, 14750]`).
-   - An RFI spanning across the equation (`startZone=0, start=14+400` to `endZone=1, end=14+700`) maps to `phys [14400, 14850)` = `450 m`.
-6. **Minimum Length Gap Exception (Variant D)**:
-   - Requesting `[10+500, 10+560)` (`60 m < 100 m`) is permitted **only** if on the same layer `[?, 10+500)` and `[10+560, ?)` are both active `APPROVED` segments (exact abutment), OR it is a revision of a previously valid RFI split by partial approval.
-7. **Concurrent Engineer Actions**:
-   - `FOR UPDATE` row lock serializes concurrent transactions; `version` mismatch or post-commit status mismatch returns HTTP `409 Conflict`.
-8. **Days Behind Schedule Calculation**:
-   - Interpolates/compares current `actualKm` against the planned trajectory from `MonthlyPlan`: finds the latest date `t_equiv` on the planned curve where `plannedKm(t_equiv) == actualKm`; `daysBehind = max(0, round((today - t_equiv) / 86400s))` when `actualKm < plannedKm(today)`.
+- **Partial Approval Splitting**, **Union Length Calculation**, **As-Of-Date History**, **Curing Time (Variant A)**, **Lab Revocation & At-Risk Flagging (Variant B)**, **Realignment Chainage Mapping (Variant C)**, **Minimum Length Gap Exception (Variant D)**, **Concurrent Engineer `FOR UPDATE` Row Locks**, and **Days Behind Schedule Interpolation** are enforced in backend services.
+- **Self-Registration & Assignment Guards**: Pending/rejected users cannot authenticate or be assigned to packages; duplicate email registrations (`409`) and duplicate active package assignments (`409`) are rejected; PM privilege escalation (`ADMIN` / `PROJECT_MANAGER` assignment or role change) returns `403`.
 
 ---
 
-## 8. Phased Development Roadmap
+## 8. Testing Matrix
 
-1. **Phase 1 — Foundation & Schema**: Backend Express app, Prisma schema, PostgreSQL setup, seed script (packages, 6 layers with curing times, demo users, sample data).
-2. **Phase 2 — Core Domain Engine**: Pure TypeScript/JS modules for Chainage Equations, Interval Algebra, Layer/Curing/MinLength Validation, State Machine, Partial Split, and Unit Tests.
-3. **Phase 3 — Transactional Services & REST APIs**: Auth/RBAC middleware (Clerk + dev test mode), Concurrency-safe `RfiService`, `ProgressService`, `PlanService`, `ReportService` (PDF), `AuditService`.
-4. **Phase 4 — Frontend Application**: Vite + React + Tailwind + Shadcn UI components, Clerk integration, Executive Dashboard + Recharts, Interactive Strip View + PNG export, RFI Lifecycle & Split Modal, Plan Import, Stuck Stretches, Admin Console.
-5. **Phase 5 — Automated Verification**: Unit tests (chainage, gaps, overlaps, realignment, curing, min-length, state machine) + API Integration Tests (including the exact Panel Scenario and simultaneous dual-engineer race test).
-
----
-
-## 9. Testing Strategy mapped to Assignment Requirements
-
-| Requirement | Test Coverage |
+| Test Suite | Coverage |
 |---|---|
-| Req 1: Server State Machine | Unit + API tests verifying every allowed transition by correct role succeeds, and every disallowed transition or wrong role returns `400/403`. |
-| Req 2: Layer Rule & Non-Overlap | Unit + API tests: GSB `[10+000..10+500]` & `[10+700..11+000]` -> WMM `[10+000..11+000]` rejected naming `10+500 to 10+700`; overlapping open/approved RFIs rejected. |
-| Req 3: Partial Approval | API test: approve `[10+000..10+300]` of `[10+000..10+500]`, verify parent `PARTLY_APPROVED`, `km done = 0.3`, child `.../R1` created for `[10+300..10+500]`. |
-| Req 4: Progress & Strip View | Unit + API tests: overlapping segments counted once, strip segments & click-through RFI mapping accurate. |
-| Req 5: Planned vs Actual | API test: upload monthly plan, verify cumulative km & `daysBehind` computation. |
-| Req 6: Stuck Stretches | API test with backdated timestamps: verify `>30d` idle stretch and `>48h` pending RFI flagged. |
-| Req 7: Two Engineers at Once | Concurrent `Promise.all` integration test firing two simultaneous `POST /decide` calls on the same RFI; asserts exactly 1 `200 OK` and 1 `409 Conflict`. |
-| Req 8: Audit Trail | Integration test asserting every state/field change writes an `AuditLog` with actor, old, new, timestamp. |
-| Variant A (Curing) | Unit + API test: GSB approved 2h ago (24h curing) blocks WMM submission with remaining curing time error. |
-| Variant B (Revocation) | API test: approve GSB -> approve WMM -> revoke GSB -> GSB `km done` drops and WMM RFI flagged `atRisk = true`. |
-| Variant C (Realignment) | Unit + API test: `14+600 -> 14+450` jump; verifies crossing RFI length (`450m`), non-collision of Z0 vs Z1 `14+500`, and accurate strip view coordinates. |
-| Variant D (Min Length) | Unit + API test: `<100m` rejected normally, allowed when filling exact `<100m` gap between two approved stretches. |
-| Stretch Goals | API test for `?asOf=` historical date & PDF generation (`application/pdf` non-empty); UI PNG export verification. |
+| `backend/tests/chainage.test.js` | Chainage parsing, gaps, overlaps, union km, partial split, curing time, realignment `14+600 -> 14+450`, min length gap exception (13 tests). |
+| `backend/tests/stateMachine.test.js` | Valid transitions, disallowed transitions, wrong-role rejections (3 tests). |
+| `backend/tests/domainRules.test.js` | Express app bootstrap, Zod schemas, realignment coordinate round-trips (4 tests). |
+| `backend/tests/packageStatus.test.js` | Package status derivation: `Not Started`, `In Progress`, `On Hold`, `Completed` (4 tests). |
+| `backend/tests/api.integration.test.js` | Live PostgreSQL + JWT integration suite: `401` auth checks, Contractor `PENDING_APPROVAL` registration + Admin approve/reject, PM package creation + PM restrictions + package isolation + Admin override + audit logs, Panel Scenario + dual-engineer `200`/`409` concurrency (4 tests). |
 
 ---
 
-## 10. Example `.env` Files (Required Keys)
+## 9. Example `.env` Files
 
 ### Backend (`backend/.env.example`)
 ```env
@@ -275,15 +219,12 @@ NODE_ENV=development
 DATABASE_URL="postgresql://postgres:postgres@localhost:5432/rfi_workflow?schema=public"
 CORS_ORIGIN="http://localhost:5173"
 
-# Clerk Authentication (obtain from https://dashboard.clerk.com)
-AUTH_MODE="clerk" # Set to "dev" only for local offline testing without Clerk keys
-CLERK_PUBLISHABLE_KEY="pk_test_your_clerk_publishable_key"
-CLERK_SECRET_KEY="sk_test_your_clerk_secret_key"
+# JWT Authentication
+JWT_SECRET="replace-with-a-strong-random-256-bit-secret"
+JWT_EXPIRES_IN="7d"
 ```
 
 ### Frontend (`frontend/.env.example`)
 ```env
 VITE_API_BASE_URL="http://localhost:4000/api"
-VITE_AUTH_MODE="clerk" # Set to "dev" only for local offline testing without Clerk keys
-VITE_CLERK_PUBLISHABLE_KEY="pk_test_your_clerk_publishable_key"
 ```
