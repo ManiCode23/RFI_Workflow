@@ -1,0 +1,16 @@
+{
+  "name": "rfi-workflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RoadTrack RFI — Highway RFI Workflow & Layer-Wise Progress Monitoring",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "setup": "node scripts/install-all.mjs",
+    "db:push": "npm --prefix backend run prisma:push",
+    "db:seed": "npm --prefix backend run prisma:seed",
+    "test": "npm --prefix backend test",
+    "test:unit": "npm --prefix backend run test:unit",
+    "test:integration": "npm --prefix backend run test:integration",
+    "build": "npm --prefix frontend run build"
+  }
+}
